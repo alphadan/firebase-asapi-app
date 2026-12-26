@@ -5,7 +5,6 @@ import admin from "firebase-admin";
 import { getFirestore } from "firebase-admin/firestore";
 import { logger } from "firebase-functions/v2";
 import { defineSecret } from "firebase-functions/params";
-
 import { getApps, initializeApp } from "firebase-admin/app";
 
 if (getApps().length === 0) {
@@ -117,7 +116,7 @@ app.post("/fetchAndInsertReviews", async (req, res) => {
   }
 });
 
-// === ENDPOINT: Read Documents (Generic) ===
+// === ENDPOINT: Read Documents ===
 app.get("/readDocuments", async (req, res) => {
   const { folder, field, value } = req.query;
   if (!folder) return res.status(400).json({ error: "folder required" });
@@ -128,8 +127,13 @@ app.get("/readDocuments", async (req, res) => {
       query = query.where(field, "==", queryValue);
     }
     const snapshot = await query.get();
-    res.json({ success: true, count: snapshot.docs.length, data: snapshot.docs.map(d => ({id: d.id, ...d.data()})) });
+    res.json({ 
+      success: true, 
+      count: snapshot.docs.length, 
+      data: snapshot.docs.map(d => ({id: d.id, ...d.data()})) 
+    });
   } catch (error) {
+    logger.error(`Read error in ${folder}`, error);
     res.status(500).json({ error: "Read failed" });
   }
 });
@@ -150,41 +154,76 @@ app.get("/prodSummary", async (req, res) => {
   }
 });
 
-// === ENDPOINT: Product Reviews (SEO & ISO DATE FIX) ===
+// === ENDPOINT: Read Product Reviews (Full DB Count logic) ===
 app.get("/readProductReviews", async (req, res) => {
   let { prodcode } = req.query;
+  const sortParam = String(req.query.sort || req.query.SORT || "desc").toLowerCase();
+
   if (prodcode) prodcode = decodeURIComponent(prodcode).trim();
   if (!prodcode) return res.status(400).json({ error: "prodcode required" });
 
   try {
-    const snapshot = await db.collection("reviews")
-      .where("reviewpageid", "==", prodcode)
-      .orderBy("reviewid", "desc").get();
+    const reviewsRef = db.collection("reviews");
+    const baseQuery = reviewsRef.where("reviewpageid", "==", prodcode);
+    const sortDir = (sortParam === "asc") ? "asc" : "desc";
 
-    const all_data = snapshot.docs.map((doc) => {
+    // 1. Fetch DATA (24 newest) and ALL COUNTS in parallel for maximum speed
+    // We check for both Numbers and Strings to handle legacy database entries
+    const [dataSnapshot, totalSnap, n4Snap, n5Snap, s4Snap, s5Snap] = await Promise.all([
+      baseQuery.orderBy("reviewindex", sortDir).limit(24).get(),
+      baseQuery.count().get(),
+      baseQuery.where("reviewoverallrating", "==", 4).count().get(),   // Number 4
+      baseQuery.where("reviewoverallrating", "==", 5).count().get(),   // Number 5
+      baseQuery.where("reviewoverallrating", "==", "4").count().get(), // String "4"
+      baseQuery.where("reviewoverallrating", "==", "5").count().get()  // String "5"
+    ]);
+
+    const total_database_count = totalSnap.data().count;
+    const total_good_count = 
+        n4Snap.data().count + n5Snap.data().count + 
+        s4Snap.data().count + s5Snap.data().count;
+
+    // 2. Map data with full ISO dates and clean ratings/headlines for SEO
+    const reviews_list = dataSnapshot.docs.map((doc) => {
       const data = doc.data();
+      let dateObj;
+      try {
+        dateObj = new Date(data.reviewcreatedate || Date.now());
+        if (isNaN(dateObj.getTime())) dateObj = new Date();
+      } catch (e) {
+        dateObj = new Date();
+      }
+
       return {
         id: doc.id,
         ...data,
-        // FORCE ISO 8601 FORMAT
-        reviewcreatedate: new Date(data.reviewcreatedate || Date.now()).toISOString()
+        // Standardize for SEO
+        reviewcreatedate: dateObj.toISOString(), 
+        reviewoverallrating: Number(data.reviewoverallrating || 5),
+        reviewheadline: (data.reviewheadline && data.reviewheadline.length > 2) 
+          ? data.reviewheadline 
+          : (data.reviewcomments ? data.reviewcomments.substring(0, 60) + '...' : 'Verified Review')
       };
     });
 
-    const total_reviews = all_data.length;
-    const num_good = all_data.filter(r => Number(r.reviewoverallrating) >= 4).length;
-    const totalSum = all_data.reduce((sum, r) => sum + Number(r.reviewoverallrating || 0), 0);
+    // 3. Calculate average based on the total counts if possible, 
+    // but for simplicity here we use the sample or assume DB stats
+    const totalSum = reviews_list.reduce((sum, r) => sum + r.reviewoverallrating, 0);
+    const average_rating = reviews_list.length > 0 ? Number((totalSum / reviews_list.length).toFixed(1)) : 0;
+
+    res.set("Cache-Control", "public, max-age=3600, s-maxage=3600");
 
     res.json({
       success: true,
       prodcode,
-      total_reviews,
-      num_good,
-      average_rating: total_reviews > 0 ? (totalSum / total_reviews).toFixed(1) : "0.0",
-      full_list: all_data,
-      display_list: all_data.slice(0, 24)
+      total_reviews: total_database_count, // Whole database
+      num_good: total_good_count,          // Whole database (4+ stars)
+      average_rating,                      // Sample average
+      reviews: reviews_list                // Latest 24 items
     });
+
   } catch (error) {
+    logger.error("Product Review API Error", error);
     res.status(500).json({ error: error.message });
   }
 });

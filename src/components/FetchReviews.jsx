@@ -23,8 +23,9 @@ const FetchReviews = ({ open, onClose, onRefresh }) => {
     e.preventDefault();
     setFetching(true);
     try {
+      // UPDATED TO V2 URL
       const response = await fetch(
-        "https://us-central1-fir-asapi.cloudfunctions.net/api/fetchAndInsertReviews",
+        "https://api-x54tyas5wq-uc.a.run.app/fetchAndInsertReviews",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
